@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 
-st.set_page_config(page_title='BTC Super Robot | V15', layout='wide')
+st.set_page_config(page_title='BTC Super Robot | V16', layout='wide')
 URL = 'https://api.exchange.coinbase.com/products/BTC-USD'
 st.markdown('''<style>
 .stApp,[data-testid="stHeader"]{background:#080b11;color:#e8edf5}
@@ -23,7 +23,7 @@ st.caption('Price-to-beat research dashboard · Simulated research only')
 def get(endpoint, params=None):
     r=requests.get(URL+endpoint,params=params,timeout=8); r.raise_for_status(); return r.json()
 
-@st.cache_data(ttl=30,show_spinner=False)
+@st.cache_data(ttl=10,show_spinner=False)
 def candles():
     d=pd.DataFrame(get('/candles',{'granularity':60}),columns=['time','low','high','open','close','volume'])
     d['time']=pd.to_datetime(d.time,unit='s',utc=True)
@@ -49,6 +49,11 @@ def dashboard():
         price=float(q['price'])
         if not 0<price<float('inf'): raise ValueError('Invalid quote')
     except Exception as e: st.warning(f'Coinbase quote unavailable: {e}')
+    saved=st.session_state.setdefault('last_forecasts',{})
+    # Never reuse a forecast from a different interval or target.
+    for old in list(saved):
+        if old != key: del saved[old]
+    error=None
     if target and price is not None:
         try:
             fresh=normalize(candles(),now.floor('min'))
@@ -59,12 +64,19 @@ def dashboard():
             row['distance']=price/target-1
             row['remaining']=max(1/60,(end-now).total_seconds()/60)
             score=float(fitted.predict_proba(row)[0,1])
-            direction='UP ↑' if score>=.5 else 'DOWN ↓'
-            color='#39d6a0' if score>=.5 else '#f16d83'
-            st.markdown(f'<div style="border:1px solid {color};border-radius:18px;padding:20px;background:#101722"><div class="eyebrow">EXPERIMENTAL EXPIRATION FORECAST</div><div style="font-size:48px;font-weight:900;color:{color}">{direction}</div><div>UP {score:.1%} · DOWN {1-score:.1%}</div></div>',unsafe_allow_html=True)
-            st.caption('Experimental Coinbase-trained model score; live target distance and remaining time updated each poll. Not calibrated for official settlement.')
-        except Exception as e: st.warning(f'Forecast unavailable: {e}')
-    else: st.info('Enter the price to beat and wait for a fresh quote to display the forecast.')
+            saved[key]={'score':score,'target':target,'generated':now,'input':row.index[-1]+pd.Timedelta(minutes=1)}
+        except Exception as e: error=str(e)
+    else: error='Enter the price to beat and wait for a fresh quote.'
+    record=saved.get(key)
+    if record and record['target']==target and pd.Timestamp.now(tz='UTC')<end:
+        score=record['score']; direction='UP ↑' if score>=.5 else 'DOWN ↓'
+        color='#39d6a0' if score>=.5 else '#f16d83'
+        status='LAST VALID FORECAST · STALE' if error else 'EXPERIMENTAL EXPIRATION FORECAST'
+        st.markdown(f'<div style="border:1px solid {color};border-radius:18px;padding:20px;background:#101722"><div class="eyebrow">{status}</div><div style="font-size:48px;font-weight:900;color:{color}">{direction}</div><div>UP {score:.1%} · DOWN {1-score:.1%}</div></div>',unsafe_allow_html=True)
+        st.caption(f"Forecast generated {record['generated']:%H:%M:%S UTC} · Candle input {record['input']:%H:%M:%S UTC}. Experimental Coinbase model, not official settlement.")
+        if error: st.warning(f'Not updating: {error}. Showing the last valid forecast, not a fresh prediction.')
+    else:
+        st.info(f'Awaiting first valid forecast for this interval. {error or "Interval expired."}')
     a,b=st.columns(2)
     a.metric('Price to beat',f'${target:,.2f}' if target else 'Not entered')
     b.metric('Coinbase latest trade',f'${price:,.2f}' if price is not None else 'Unavailable')
@@ -80,7 +92,7 @@ def dashboard():
         fig.update_layout(template='plotly_dark',paper_bgcolor='#0d121b',plot_bgcolor='#0d121b',height=440,xaxis_rangeslider_visible=False,margin=dict(l=8,r=8,t=20,b=10),yaxis_side='right')
         st.plotly_chart(fig,use_container_width=True)
     except Exception as e: st.warning(f'Chart unavailable: {e}')
-    st.caption('Quote polls every second while open; candles refresh every 30 seconds. A new interval requires a new reference.')
+    st.caption('Quote polls every second while open; candles refresh every 10 seconds. A new interval requires a new reference.')
 
 
 
