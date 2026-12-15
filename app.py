@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 
-st.set_page_config(page_title='BTC Super Robot | V14', layout='wide')
+st.set_page_config(page_title='BTC Super Robot | V15', layout='wide')
 URL = 'https://api.exchange.coinbase.com/products/BTC-USD'
 st.markdown('''<style>
 .stApp,[data-testid="stHeader"]{background:#080b11;color:#e8edf5}
@@ -49,6 +49,22 @@ def dashboard():
         price=float(q['price'])
         if not 0<price<float('inf'): raise ValueError('Invalid quote')
     except Exception as e: st.warning(f'Coinbase quote unavailable: {e}')
+    if target and price is not None:
+        try:
+            fresh=normalize(candles(),now.floor('min'))
+            merged=pd.concat([hist,fresh]); merged=merged[~merged.index.duplicated(keep='last')].sort_index().asfreq('min')
+            x,_=dataset(merged)
+            row=x.tail(1).copy()
+            if row.empty or now-(row.index[-1]+pd.Timedelta(minutes=1))>pd.Timedelta(minutes=2): raise ValueError('Awaiting fresh completed candles')
+            row['distance']=price/target-1
+            row['remaining']=max(1/60,(end-now).total_seconds()/60)
+            score=float(fitted.predict_proba(row)[0,1])
+            direction='UP ↑' if score>=.5 else 'DOWN ↓'
+            color='#39d6a0' if score>=.5 else '#f16d83'
+            st.markdown(f'<div style="border:1px solid {color};border-radius:18px;padding:20px;background:#101722"><div class="eyebrow">EXPERIMENTAL EXPIRATION FORECAST</div><div style="font-size:48px;font-weight:900;color:{color}">{direction}</div><div>UP {score:.1%} · DOWN {1-score:.1%}</div></div>',unsafe_allow_html=True)
+            st.caption('Experimental Coinbase-trained model score; live target distance and remaining time updated each poll. Not calibrated for official settlement.')
+        except Exception as e: st.warning(f'Forecast unavailable: {e}')
+    else: st.info('Enter the price to beat and wait for a fresh quote to display the forecast.')
     a,b=st.columns(2)
     a.metric('Price to beat',f'${target:,.2f}' if target else 'Not entered')
     b.metric('Coinbase latest trade',f'${price:,.2f}' if price is not None else 'Unavailable')
@@ -106,12 +122,13 @@ def fit_history(d):
     stats=(accuracy_score(actual,p>=.5),accuracy_score(actual,baseline),brier_score_loss(actual,p),len(actual))
     m=model(); m.fit(x,y); return m,stats
 
-st.header('01 / Quarter-hour forecasting laboratory')
+st.caption('QUARTER-HOUR FORECASTING ENGINE')
 st.caption('Independent Coinbase research target: closing price at quarter-hour end versus preceding boundary candle close. Not an official contract prediction.')
 try:
     with st.spinner('Training on completed quarter-hour outcomes…'):
         hist=historical(); fitted,stats=fit_history(hist)
-    a,b,c=st.columns(3); a.metric('Historical holdout accuracy',f'{stats[0]:.1%}'); b.metric('Persistence baseline',f'{stats[1]:.1%}'); c.metric('Holdout observations',stats[3]); st.caption(f'Brier score: {stats[2]:.3f}. Model scores are not independently calibrated.')
+    with st.expander('Historical model validation'):
+        a,b,c=st.columns(3); a.metric('Historical holdout accuracy',f'{stats[0]:.1%}'); b.metric('Persistence baseline',f'{stats[1]:.1%}'); c.metric('Holdout observations',stats[3]); st.caption(f'Brier score: {stats[2]:.3f}. Model scores are not independently calibrated.')
 except Exception as e:
     st.warning(f'Research model unavailable: {e}'); dashboard(); st.stop()
 
@@ -143,5 +160,5 @@ def lab():
         if not settled.empty: st.download_button('Export completed research records',settled.to_csv(index=False),'research.csv',key='research_export')
         st.caption('Session-only records; export before closing. Historical training refreshes after cache expiry and full page reload. No guaranteed improvement.')
     except Exception as e: st.warning(f'Research update unavailable: {e}')
-lab()
 dashboard()
+lab()
