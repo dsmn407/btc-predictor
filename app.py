@@ -136,16 +136,16 @@ def live():
         anchor_stamp=anchor-pd.Timedelta(minutes=1)
         reference=merged.close.get(anchor_stamp,np.nan)
         if stale or not np.isfinite(reference):
-            st.warning('STAY OUT — awaiting completed boundary candle or fresh data.'); return
+            st.warning('Forecast unavailable — awaiting completed boundary candle or fresh data.'); return
         p=float(predict(m,x.tail(1))[0])
         st.caption(f'Fixed interval reference: ${reference:,.2f}')
         with st.container(border=True):
             st.caption('FIXED 15-MINUTE INTERVAL FORECAST')
-            if stale: st.error('WAIT — market data is stale')
-            elif not passed: st.warning('STAY OUT — model has not passed benchmark checks')
-            elif .2<p<.8: st.warning('STAY OUT — weak directional score')
-            elif p>=.8: st.success('UP — research forecast, not a buy recommendation')
-            else: st.error('DOWN / FLAT — research forecast, not a buy recommendation')
+            if p > .5: st.success('UP — higher model score')
+            elif p < .5: st.error('DOWN / FLAT — higher model score')
+            else: st.info('EVEN — equal model scores')
+            if not passed: st.caption('Reliability warning: model has not passed benchmark checks.')
+            elif .2<p<.8: st.caption('Reliability warning: weak directional score.')
             st.markdown(f'<div style="display:flex;justify-content:space-between;gap:12px;font-size:1.35rem;font-weight:700"><span style="color:#22a85a">UP {p:.0%}</span><span style="color:#e05252">DOWN / FLAT {1-p:.0%}</span></div><div style="display:flex;height:12px;border-radius:8px;overflow:hidden;margin:12px 0"><div style="width:{p*100:.3f}%;background:#22a85a"></div><div style="flex:1;background:#e05252"></div></div>',unsafe_allow_html=True)
             st.caption('Uncalibrated model scores, not verified probabilities.')
             st.write(f'Forecast ends: **{target:%H:%M UTC}**')
