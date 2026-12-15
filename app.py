@@ -74,3 +74,63 @@ def dashboard():
     st.caption('Quote polls every second while open; candles refresh every 30 seconds. A new interval requires a new reference.')
 
 dashboard()
+
+# Independent paper experiment: next completed Coinbase candle direction.
+# Deliberately separate from the manually entered contract reference.
+import numpy as np
+from sklearn.linear_model import SGDClassifier
+from sklearn.preprocessing import StandardScaler
+
+st.header('02 / Adaptive research lab')
+st.caption('Experimental Coinbase next-minute direction model. Not a contract settlement forecast or trading signal.')
+
+def research_features(frame):
+    c=frame.close.astype(float)
+    r=c.pct_change()
+    return pd.DataFrame({'r1':r,'r3':c.pct_change(3),'r5':c.pct_change(5),'vol':r.rolling(10).std(),'range':(frame.high-frame.low)/c}).replace([np.inf,-np.inf],np.nan)
+
+@st.fragment(run_every='15s')
+def research():
+    try:
+        frame=candles().set_index('time').sort_index()
+        frame=frame[~frame.index.duplicated()].asfreq('min')
+        frame=frame[frame.index < pd.Timestamp.now(tz='UTC').floor('min')]
+        x=research_features(frame)
+        future=frame.close.shift(-1)
+        valid=x.notna().all(axis=1)&future.notna()&frame.close.notna()
+        train=x.loc[valid]; y=(future.loc[valid]>frame.close.loc[valid]).astype(int)
+        if len(train)<50 or y.nunique()<2: raise ValueError('Not enough complete training observations')
+        state=st.session_state.get('adaptive_lab')
+        if state is None:
+            scaler=StandardScaler().fit(train)
+            model=SGDClassifier(loss='log_loss',random_state=42,alpha=.01)
+            model.partial_fit(scaler.transform(train),y,classes=[0,1])
+            state={'scaler':scaler,'model':model,'last':train.index[-1],'rows':{},'updates':0}
+            st.session_state['adaptive_lab']=state
+        for stamp,row in state['rows'].items():
+            if row['actual'] is None:
+                nxt=stamp+pd.Timedelta(minutes=1)
+                if nxt in frame.index and pd.notna(frame.close.loc[nxt]):
+                    row['actual']=int(frame.close.loc[nxt]>row['reference'])
+        fresh=train[train.index>state['last']]
+        if len(fresh):
+            state['model'].partial_fit(state['scaler'].transform(fresh),y.loc[fresh])
+            state['last']=fresh.index[-1]; state['updates']+=len(fresh)
+        stamp=frame.index[-1]
+        if stamp not in state['rows'] and x.loc[stamp].notna().all() and pd.Timestamp.now(tz='UTC') < stamp+pd.Timedelta(minutes=2):
+            p=float(state['model'].predict_proba(state['scaler'].transform(x.loc[[stamp]]))[0,1])
+            state['rows'][stamp]={'issued':pd.Timestamp.now(tz='UTC').isoformat(),'score':p,'reference':float(frame.close.loc[stamp]),'actual':None}
+        rows=pd.DataFrame.from_dict(state['rows'],orient='index')
+        a,b=st.columns(2)
+        a.metric('New labeled training examples',state['updates'])
+        if not rows.empty:
+            settled=rows.dropna(subset=['actual'])
+            b.metric('Resolved paper forecasts',f'{len(settled)} / 1000')
+            if len(settled):
+                st.metric('Observed paper accuracy',f'{((settled.score>=.5)==settled.actual).mean():.1%}')
+            st.progress(min(len(settled)/1000,1.0))
+            st.dataframe(rows.sort_index(ascending=False),use_container_width=True)
+            st.download_button('Export experiment CSV',rows.to_csv(),'research.csv',key='research_export')
+        st.caption('Model updates once per newly available labeled candle. Session-only records; closing or restarting the app may erase them. No official settlement validation.')
+    except Exception as e: st.warning(f'Research lab unavailable: {e}')
+research()
