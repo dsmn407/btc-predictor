@@ -1,37 +1,107 @@
-import requests, pandas as pd, numpy as np, streamlit as st
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import accuracy_score, brier_score_loss
 import time
-st.set_page_config(page_title='BTC Predictor AI',layout='wide')
-st.title('BTC Predictor AI')
-st.caption('Research prototype • Coinbase BTC-USD • 15-minute rolling forecast')
-@st.cache_data(ttl=60)
-def load():
-    end=pd.Timestamp.now(tz='UTC').floor('min'); frames=[]
-    for i in range(12):
-        e=end-pd.Timedelta(minutes=299*i); s=e-pd.Timedelta(minutes=299)
-        r=requests.get('https://api.exchange.coinbase.com/products/BTC-USD/candles',params={'granularity':60,'start':s.isoformat(),'end':e.isoformat()},timeout=15); r.raise_for_status()
-        frames.append(pd.DataFrame(r.json(),columns=['time','low','high','open','close','volume']))
-        time.sleep(.15)
-    d=pd.concat(frames).drop_duplicates('time').sort_values('time'); d.index=pd.to_datetime(d.time,unit='s',utc=True); d=d.drop(columns='time'); d=d[d.index<end].asfreq('min'); return d
-try: d=load()
-except Exception as e: st.error(f'Market data unavailable: {e}'); st.stop()
-c=d.close; ret=c.pct_change(fill_method=None); x=pd.DataFrame(index=d.index)
-for n in [1,3,5,15,30,60]:
-    x[f'return_{n}']=c.pct_change(n,fill_method=None); x[f'volatility_{n}']=ret.rolling(n).std() if n>1 else ret.abs(); x[f'volume_{n}']=d.volume/d.volume.rolling(max(n,5)).mean()-1
-x['range']=(d.high-d.low)/c; x['ema_gap']=c.ewm(span=12).mean()/c.ewm(span=26).mean()-1
-future=c.shift(-15); valid=x.replace([np.inf,-np.inf],np.nan).dropna(); labeled=valid.loc[future.loc[valid.index].notna() & c.loc[valid.index].notna()]; y=(future>c).astype(int)
-if len(labeled)<500 or valid.empty: st.error('Not enough complete market history.'); st.stop()
-cut=labeled.index[int(len(labeled)*.75)]; train=labeled[labeled.index<cut-pd.Timedelta(minutes=15)]; test=labeled[labeled.index>=cut].iloc[::15]
-if y.loc[train.index].nunique()<2 or len(test)<10: st.error('Insufficient varied training or test data.'); st.stop()
-model=HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=15,l2_regularization=2,random_state=42); model.fit(train,y.loc[train.index]); p=model.predict_proba(test)[:,1]; actual=y.loc[test.index]
-a,b,c1=st.columns(3); a.metric('Held-out accuracy',f'{accuracy_score(actual,p>=.5):.1%}'); b.metric('Brier score',f'{brier_score_loss(actual,p):.3f}'); c1.metric('Test forecasts',len(test)); st.caption(f'Majority-class baseline on test: {max(actual.mean(),1-actual.mean()):.1%}. Short sample; not evidence of durable predictive power.')
-model.fit(labeled,y.loc[labeled.index]); latest=valid.iloc[[-1]]; stamp=latest.index[0]; prob=model.predict_proba(latest)[0,1]; price=float(d.close.loc[stamp]); stale=pd.Timestamp.now(tz='UTC')-stamp>pd.Timedelta(minutes=3)
-if stale: st.warning('Latest complete data is stale; forecast withheld.')
-else:
-    a,b,c1=st.columns(3); a.metric('Last closed candle',f'${price:,.2f}'); b.metric('Model score UP',f'{prob:.1%}'); c1.metric('Model score DOWN / flat',f'{1-prob:.1%}'); st.info('Low confidence / no clear signal' if .4<prob<.6 else 'Directional model signal — not a verified probability or trading recommendation'); st.caption(f'Reference candle closes {(stamp+pd.Timedelta(minutes=1)):%Y-%m-%d %H:%M} UTC; target {(stamp+pd.Timedelta(minutes=16)):%H:%M} UTC')
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
 import plotly.graph_objects as go
-q=d.tail(120); fig=go.Figure(go.Candlestick(x=q.index,open=q.open,high=q.high,low=q.low,close=q.close)); fig.update_layout(height=420,xaxis_rangeslider_visible=False); st.plotly_chart(fig,use_container_width=True)
-st.subheader('Held-out predictions'); st.dataframe(pd.DataFrame({'UP score':p,'Actual UP':actual,'Correct':(p>=.5)==actual}).sort_index(ascending=False),use_container_width=True)
-st.caption('Scores are uncalibrated. Flat outcomes count as down/not up. No live order book, persistent logging, or automated trading in this prototype.')
-if st.button('Refresh market data'): st.cache_data.clear(); st.rerun()
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, brier_score_loss
+
+st.set_page_config(page_title='BTC Super Robot', layout='wide')
+URL='https://api.exchange.coinbase.com/products/BTC-USD'
+STEP=300
+@st.cache_data(ttl=3600, show_spinner=False)
+def history(days):
+    end=pd.Timestamp.now(tz='UTC').floor('5min'); frames=[]
+    for i in range(int(np.ceil(days*288/299))):
+        e=end-pd.Timedelta(seconds=STEP*299*i); s=e-pd.Timedelta(seconds=STEP*299)
+        r=requests.get(URL+'/candles',params=dict(granularity=STEP,start=s.isoformat(),end=e.isoformat()),timeout=20); r.raise_for_status()
+        frames.append(pd.DataFrame(r.json(),columns=['time','low','high','open','close','volume'])); time.sleep(.15)
+    return clean(frames,end)
+def clean(frames,end):
+    d=pd.concat(frames).drop_duplicates('time').sort_values('time'); d.index=pd.to_datetime(d.pop('time'),unit='s',utc=True); return d[d.index<end].asfreq('5min')
+@st.cache_data(ttl=30,show_spinner=False)
+def recent():
+    end=pd.Timestamp.now(tz='UTC').floor('5min'); r=requests.get(URL+'/candles',params={'granularity':STEP},timeout=15); r.raise_for_status(); return clean([pd.DataFrame(r.json(),columns=['time','low','high','open','close','volume'])],end)
+def features(d):
+    c=d.close; r=c.pct_change(fill_method=None); x=pd.DataFrame(index=d.index)
+    for n in [1,3,6,12,24,72,288]:
+        x[f'ret{n}']=c.pct_change(n,fill_method=None); x[f'vol{n}']=r.rolling(max(n,3)).std(); x[f'volume{n}']=d.volume/d.volume.rolling(max(n,3)).mean()-1
+    x['range']=(d.high-d.low)/c; x['body']=(c-d.open)/c; x['ema']=c.ewm(span=12).mean()/c.ewm(span=48).mean()-1
+    x['rsi']=r.clip(lower=0).rolling(14).mean()/(r.abs().rolling(14).mean()+1e-12)
+    return x.replace([np.inf,-np.inf],np.nan).dropna()
+def models():
+    return [make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=500)),HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=15,l2_regularization=5,random_state=42)]
+def fit_pair(x,y):
+    if y.nunique()<2: raise ValueError('Training requires both directions')
+    m=models()
+    for a in m:a.fit(x,y)
+    return m
+def predict(m,x):return np.mean([a.predict_proba(x)[:,1] for a in m],axis=0)
+@st.cache_resource(ttl=3600,show_spinner=False)
+def train(d):
+    x=features(d); future=d.close.shift(-3); x=x.loc[future.reindex(x.index).notna()]; y=(future>d.close).astype(int).reindex(x.index)
+    if len(x)<2000:raise ValueError('Insufficient complete history')
+    rows=[]
+    for a,b in zip([.5,.625,.75,.875],[.625,.75,.875,1.]):
+        start=x.index[int(len(x)*a)]; tr=x.index<start-pd.Timedelta(minutes=15); te=x.iloc[int(len(x)*a):int(len(x)*b)]; te=te[(te.index.minute%15)==0]
+        m=fit_pair(x.loc[tr],y.loc[tr]); p=predict(m,te); base=int(y.loc[tr].mean()>=.5); rows.append(pd.DataFrame({'score':p,'actual':y.loc[te.index],'baseline':base},index=te.index))
+    return fit_pair(x,y),pd.concat(rows)
+
+st.markdown("""<style>
+.block-container {max-width: 960px; padding-top: 2.5rem; padding-bottom: 2rem;}
+[data-testid="stMetricValue"] {font-size: 1.65rem;}
+[data-testid="stMetricLabel"] {white-space: normal;}
+@media(max-width: 600px) {.block-container {padding-left: 1rem; padding-right: 1rem;} h1 {font-size: 1.8rem !important;}}
+</style>""", unsafe_allow_html=True)
+st.title('₿ BTC Super Robot')
+st.caption('Bitcoin / USD · 15-minute forecast · Research prototype')
+with st.sidebar:
+    days=st.selectbox('Training history (days)',[30,60,90],index=0)
+    st.caption('Market data refreshes every 30 seconds while open.')
+try:
+    with st.spinner('Preparing market history and testing AI models…'):
+        d=history(days); m,t=train(d)
+except Exception as e:
+    st.error(f'History or training unavailable: {e}'); st.stop()
+acc=accuracy_score(t.actual,t.score>=.5); base=accuracy_score(t.actual,t.baseline); brier=brier_score_loss(t.actual,t.score)
+passed=acc>base and brier<.25
+@st.fragment(run_every='30s')
+def live():
+    try:
+        r=recent(); merged=pd.concat([d,r]); merged=merged[~merged.index.duplicated(keep='last')].sort_index().asfreq('5min'); x=features(merged); stamp=x.index[-1]; close=stamp+pd.Timedelta(minutes=5); now=pd.Timestamp.now(tz='UTC'); p=float(predict(m,x.tail(1))[0]); target=close+pd.Timedelta(minutes=15)
+        stale=now-close>pd.Timedelta(minutes=6) or close>now
+        st.metric('Bitcoin · last completed 5-minute candle',f'${merged.close.loc[stamp]:,.2f}')
+        with st.container(border=True):
+            st.caption('15-MINUTE FORECAST')
+            if stale: st.error('WAIT — market data is stale')
+            elif not passed: st.warning('WAIT — model has not passed benchmark checks')
+            elif .4<p<.6: st.warning('WAIT — weak directional score')
+            elif p>=.6: st.success('UP — research signal')
+            else: st.info('DOWN / FLAT — research signal')
+            st.markdown(f'<div style="display:flex;justify-content:space-between;gap:12px;font-size:1.35rem;font-weight:700"><span style="color:#22a85a">UP {p:.0%}</span><span style="color:#e05252">DOWN / FLAT {1-p:.0%}</span></div><div style="display:flex;height:12px;border-radius:8px;overflow:hidden;margin:12px 0"><div style="width:{p*100:.3f}%;background:#22a85a"></div><div style="flex:1;background:#e05252"></div></div>',unsafe_allow_html=True)
+            st.caption('Uncalibrated model scores, not verified probabilities.')
+            st.write(f'Forecast ends: **{target:%H:%M UTC}**')
+            st.caption(f'Reference: {close:%Y-%m-%d %H:%M UTC} · Updated {now:%H:%M:%S UTC}')
+        st.subheader('Price chart')
+        hours=st.radio('Chart window',[1,3,6,12],index=1,horizontal=True,format_func=lambda h:f'{h}h')
+        q=merged.tail(hours*12); fig=go.Figure(go.Candlestick(x=q.index,open=q.open,high=q.high,low=q.low,close=q.close)); fig.update_layout(template='plotly_dark',height=320,margin=dict(l=8,r=8,t=10,b=10),xaxis_rangeslider_visible=False,yaxis_side='right'); st.plotly_chart(fig,use_container_width=True)
+        with st.expander('Market buying and selling pressure',expanded=True):
+            try:
+                book=requests.get(URL+'/book',params={'level':2},timeout=8); book.raise_for_status(); j=book.json(); bids=sum(float(z[1]) for z in j['bids'][:20]); asks=sum(float(z[1]) for z in j['asks'][:20]); share=bids/(bids+asks)
+                st.write(f'**Buy orders {share:.0%} · Sell orders {1-share:.0%}**'); st.progress(share); st.caption('Top 20 order book levels; resting orders, not executed trades. Not used by the model.')
+            except Exception: st.caption('Order book unavailable.')
+    except Exception as e: st.error(f'Live update unavailable: {e}')
+live()
+with st.expander('AI accuracy & historical testing'):
+    st.metric('Walk-forward accuracy',f'{acc:.1%}')
+    st.metric('Baseline accuracy',f'{base:.1%}')
+    st.metric('Brier score (lower is better)',f'{brier:.3f}')
+    st.metric('Test forecasts',len(t))
+    st.caption('Four chronological test windows; 15-minute purge; non-overlapping targets. Passing checks does not establish future accuracy.')
+    st.dataframe(t.assign(correct=(t.score>=.5)==t.actual).sort_index(ascending=False),use_container_width=True)
+    st.download_button('Export historical test results',t.to_csv(),'backtest.csv')
+st.caption('Research only. No automated trading or persistent live logging. Refreshes while open; reload to refresh training after cache expiry.')
