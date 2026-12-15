@@ -1,14 +1,15 @@
 import time
+import math
 import requests
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 
-st.set_page_config(page_title='BTC Super Robot | V8', layout='wide')
+st.set_page_config(page_title='BTC Super Robot | V9', layout='wide')
 URL = 'https://api.exchange.coinbase.com/products/BTC-USD'
 st.markdown('''<style>.stApp,[data-testid="stHeader"]{background:#0b0d10;color:#e9e4d8} h1,h2,h3,[data-testid="stMetricValue"]{color:#e8c98b!important}.block-container{max-width:1300px;padding-top:3rem}</style>''',unsafe_allow_html=True)
-st.title('₿ BTC SUPER ROBOT · V8')
-st.caption('Price-to-beat research dashboard · No trading signals')
+st.title('₿ BTC SUPER ROBOT · V9')
+st.caption('Price-to-beat research dashboard · Simulated research only')
 
 def get(endpoint, params=None):
     r=requests.get(URL+endpoint,params=params,timeout=8); r.raise_for_status(); return r.json()
@@ -49,6 +50,12 @@ def dashboard():
     st.caption('Reference is manually entered, not independently verified. Coinbase trades are not the official settlement index.')
     try:
         q=candles().tail(60)
+        # Illustrative persistence baseline, not a trained AI or official settlement forecast.
+        if target and price is not None:
+            st.subheader('Experimental direction baseline')
+            direction = 'UP' if price > target else 'DOWN / FLAT'
+            st.write(f'**{direction}** — assumes the latest Coinbase price persists until expiry.')
+            st.caption('Paper research only. This baseline is not a calibrated probability or a verified Kalshi prediction.')
         fig=go.Figure(go.Candlestick(x=q.time,open=q.open,high=q.high,low=q.low,close=q.close))
         if target: fig.add_hline(y=target,line_color='#c9a66b',line_dash='dash',annotation_text='Price to beat')
         fig.update_layout(template='plotly_dark',paper_bgcolor='#131519',plot_bgcolor='#131519',height=350,xaxis_rangeslider_visible=False,margin=dict(l=8,r=8,t=20,b=10),yaxis_side='right')
