@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 
-st.set_page_config(page_title='BTC Super Robot | V12', layout='wide')
+st.set_page_config(page_title='BTC Super Robot | V13', layout='wide')
 URL = 'https://api.exchange.coinbase.com/products/BTC-USD'
 st.markdown('''<style>
 .stApp,[data-testid="stHeader"]{background:#080b11;color:#e8edf5}
@@ -129,8 +129,20 @@ def lab():
         if 60<= (now-start).total_seconds()<120 and stamp in x.index and stamp.isoformat() not in records:
             records[stamp.isoformat()]={'interval':stamp.isoformat(),'recorded':now.isoformat(),'score':float(fitted.predict_proba(x.loc[[stamp]])[0,1]),'actual':None}
         rec=records.get(stamp.isoformat())
-        if rec: st.info('Current interval research forecast recorded. Results are revealed after expiry.')
+        if rec: st.info('Current interval research forecast recorded for independent Coinbase testing.')
         else: st.caption('Waiting for the next minute-one research observation.')
+        target=st.session_state.get('targets',{}).get(start.isoformat())
+        st.subheader('Experimental expiration forecast')
+        if target and stamp in x.index and rec is not None:
+            live_x=x.loc[[stamp]].copy()
+            observed=float(d.loc[stamp,'close'])
+            live_x.loc[stamp,'distance']=observed/target-1
+            score=float(fitted.predict_proba(live_x)[0,1])
+            st.markdown(f"### {'UP ↑' if score>=.5 else 'DOWN ↓'}")
+            a,b=st.columns(2); a.metric('Above target score',f'{score:.1%}'); b.metric('At or below target score',f'{1-score:.1%}')
+            st.caption(f'Fixed minute-one model input · Target ${target:,.2f} · Expiration {start+pd.Timedelta(minutes=15):%H:%M UTC}. Experimental transfer of Coinbase model to manually entered target; not calibrated or validated against official settlements.')
+        else:
+            st.caption('Enter the reference and wait for a recorded minute-one observation. Missed observations are not backfilled.')
         rows=pd.DataFrame(list(records.values())); settled=rows.dropna(subset=['actual']).copy() if not rows.empty else rows
         st.progress(min(len(settled)/1000,1.0)); st.write(f'{len(settled)} / 1,000 completed paper forecasts')
         if not settled.empty:
