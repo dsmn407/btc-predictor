@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 
-st.set_page_config(page_title='BTC Super Robot | V10', layout='wide')
+st.set_page_config(page_title='BTC Super Robot | V12', layout='wide')
 URL = 'https://api.exchange.coinbase.com/products/BTC-USD'
 st.markdown('''<style>
 .stApp,[data-testid="stHeader"]{background:#080b11;color:#e8edf5}
@@ -59,13 +59,6 @@ def dashboard():
     st.caption('Reference is manually entered, not independently verified. Coinbase trades are not the official settlement index.')
     try:
         q=candles().tail(60)
-        # Illustrative persistence baseline, not a trained AI or official settlement forecast.
-        if target and price is not None:
-            st.subheader('01 / Persistence research baseline')
-            direction = 'UP' if price > target else 'DOWN / FLAT'
-            st.markdown(f'### {direction}')
-            st.caption('Assumes the latest Coinbase price persists until expiry.')
-            st.caption('Paper research only. This baseline is not a calibrated probability or a verified Kalshi prediction.')
         fig=go.Figure(go.Candlestick(x=q.time,open=q.open,high=q.high,low=q.low,close=q.close,increasing_line_color='#39d6a0',decreasing_line_color='#f16d83'))
         if target: fig.add_hline(y=target,line_color='#c9a66b',line_dash='dash',annotation_text='Price to beat')
         fig.update_layout(template='plotly_dark',paper_bgcolor='#0d121b',plot_bgcolor='#0d121b',height=440,xaxis_rangeslider_visible=False,margin=dict(l=8,r=8,t=20,b=10),yaxis_side='right')
@@ -75,62 +68,74 @@ def dashboard():
 
 dashboard()
 
-# Independent paper experiment: next completed Coinbase candle direction.
-# Deliberately separate from the manually entered contract reference.
+
+# Standalone research experiment: predict fixed quarter-hour Coinbase outcomes.
 import numpy as np
-from sklearn.linear_model import SGDClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, brier_score_loss
 
-st.header('02 / Adaptive research lab')
-st.caption('Experimental Coinbase next-minute direction model. Not a contract settlement forecast or trading signal.')
+@st.cache_data(ttl=3600,show_spinner=False)
+def historical():
+    end=pd.Timestamp.now(tz='UTC').floor('min'); chunks=[]
+    for i in range(34):
+        e=end-pd.Timedelta(minutes=299*i); a=e-pd.Timedelta(minutes=299)
+        chunks.append(pd.DataFrame(get('/candles',{'granularity':60,'start':a.isoformat(),'end':e.isoformat()}),columns=['time','low','high','open','close','volume']))
+        time.sleep(.15)
+    return normalize(pd.concat(chunks),end)
 
-def research_features(frame):
-    c=frame.close.astype(float)
-    r=c.pct_change()
-    return pd.DataFrame({'r1':r,'r3':c.pct_change(3),'r5':c.pct_change(5),'vol':r.rolling(10).std(),'range':(frame.high-frame.low)/c}).replace([np.inf,-np.inf],np.nan)
+def normalize(d,end):
+    d=d.copy(); d['time']=pd.to_datetime(d.time,unit='s',utc=True) if pd.api.types.is_numeric_dtype(d.time) else pd.to_datetime(d.time,utc=True)
+    return d.drop_duplicates('time').set_index('time').sort_index().loc[lambda x:x.index<end].asfreq('min')
+
+def dataset(d):
+    c=d.close; r=c.pct_change(fill_method=None); decision=d.index+pd.Timedelta(minutes=1); start=decision.floor('15min')
+    ref=c.reindex(start-pd.Timedelta(minutes=1)).to_numpy(); final=c.reindex(start+pd.Timedelta(minutes=14)).to_numpy()
+    x=pd.DataFrame({'return1':r,'return5':c.pct_change(5,fill_method=None),'return15':c.pct_change(15,fill_method=None),'volatility':r.rolling(30).std(),'range':(d.high-d.low)/c,'distance':c.to_numpy()/ref-1},index=d.index)
+    x=x.replace([np.inf,-np.inf],np.nan); mask=(decision.minute%15==1)&x.notna().all(axis=1)
+    y=pd.Series(np.where(np.isfinite(final)&np.isfinite(ref),(final>ref).astype(float),np.nan),index=d.index)
+    return x.loc[mask],y.loc[mask]
+
+def model(): return make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=500))
+
+@st.cache_resource(ttl=3600,show_spinner=False)
+def fit_history(d):
+    x,y=dataset(d); x=x.loc[y.notna()]; y=y.dropna(); split=int(len(x)*.7)
+    if split<100 or y.iloc[:split].nunique()<2: raise ValueError('Insufficient labeled history')
+    m=model(); m.fit(x.iloc[:split],y.iloc[:split]); p=m.predict_proba(x.iloc[split:])[:,1]; actual=y.iloc[split:]; baseline=(x.iloc[split:].distance>0).astype(int)
+    stats=(accuracy_score(actual,p>=.5),accuracy_score(actual,baseline),brier_score_loss(actual,p),len(actual))
+    m=model(); m.fit(x,y); return m,stats
+
+st.header('02 / Quarter-hour forecasting laboratory')
+st.caption('Independent Coinbase research target: closing price at quarter-hour end versus preceding boundary candle close. Not an official contract prediction.')
+try:
+    with st.spinner('Training on completed quarter-hour outcomes…'):
+        hist=historical(); fitted,stats=fit_history(hist)
+    a,b,c=st.columns(3); a.metric('Historical holdout accuracy',f'{stats[0]:.1%}'); b.metric('Persistence baseline',f'{stats[1]:.1%}'); c.metric('Holdout observations',stats[3]); st.caption(f'Brier score: {stats[2]:.3f}. Model scores are not independently calibrated.')
+except Exception as e:
+    st.warning(f'Research model unavailable: {e}'); st.stop()
 
 @st.fragment(run_every='15s')
-def research():
+def lab():
     try:
-        frame=candles().set_index('time').sort_index()
-        frame=frame[~frame.index.duplicated()].asfreq('min')
-        frame=frame[frame.index < pd.Timestamp.now(tz='UTC').floor('min')]
-        x=research_features(frame)
-        future=frame.close.shift(-1)
-        valid=x.notna().all(axis=1)&future.notna()&frame.close.notna()
-        train=x.loc[valid]; y=(future.loc[valid]>frame.close.loc[valid]).astype(int)
-        if len(train)<50 or y.nunique()<2: raise ValueError('Not enough complete training observations')
-        state=st.session_state.get('adaptive_lab')
-        if state is None:
-            scaler=StandardScaler().fit(train)
-            model=SGDClassifier(loss='log_loss',random_state=42,alpha=.01)
-            model.partial_fit(scaler.transform(train),y,classes=[0,1])
-            state={'scaler':scaler,'model':model,'last':train.index[-1],'rows':{},'updates':0}
-            st.session_state['adaptive_lab']=state
-        for stamp,row in state['rows'].items():
-            if row['actual'] is None:
-                nxt=stamp+pd.Timedelta(minutes=1)
-                if nxt in frame.index and pd.notna(frame.close.loc[nxt]):
-                    row['actual']=int(frame.close.loc[nxt]>row['reference'])
-        fresh=train[train.index>state['last']]
-        if len(fresh):
-            state['model'].partial_fit(state['scaler'].transform(fresh),y.loc[fresh])
-            state['last']=fresh.index[-1]; state['updates']+=len(fresh)
-        stamp=frame.index[-1]
-        if stamp not in state['rows'] and x.loc[stamp].notna().all() and pd.Timestamp.now(tz='UTC') < stamp+pd.Timedelta(minutes=2):
-            p=float(state['model'].predict_proba(state['scaler'].transform(x.loc[[stamp]]))[0,1])
-            state['rows'][stamp]={'issued':pd.Timestamp.now(tz='UTC').isoformat(),'score':p,'reference':float(frame.close.loc[stamp]),'actual':None}
-        rows=pd.DataFrame.from_dict(state['rows'],orient='index')
-        a,b=st.columns(2)
-        a.metric('New labeled training examples',state['updates'])
-        if not rows.empty:
-            settled=rows.dropna(subset=['actual'])
-            b.metric('Resolved paper forecasts',f'{len(settled)} / 1000')
-            if len(settled):
-                st.metric('Observed paper accuracy',f'{((settled.score>=.5)==settled.actual).mean():.1%}')
-            st.progress(min(len(settled)/1000,1.0))
-            st.dataframe(rows.sort_index(ascending=False),use_container_width=True)
-            st.download_button('Export experiment CSV',rows.to_csv(),'research.csv',key='research_export')
-        st.caption('Model updates once per newly available labeled candle. Session-only records; closing or restarting the app may erase them. No official settlement validation.')
-    except Exception as e: st.warning(f'Research lab unavailable: {e}')
-research()
+        now=pd.Timestamp.now(tz='UTC'); start=now.floor('15min'); fresh=normalize(candles(),now.floor('min')); d=pd.concat([hist,fresh]); d=d[~d.index.duplicated(keep='last')].sort_index().asfreq('min'); x,y=dataset(d)
+        records=st.session_state.setdefault('research_records',{})
+        for key,rec in records.items():
+            stamp=pd.Timestamp(key)
+            if rec['actual'] is None and stamp in y.index and pd.notna(y.loc[stamp]): rec['actual']=int(y.loc[stamp])
+        stamp=start
+        # Only capture the predeclared minute-one observation; never backfill a missed forecast.
+        if 60<= (now-start).total_seconds()<120 and stamp in x.index and stamp.isoformat() not in records:
+            records[stamp.isoformat()]={'interval':stamp.isoformat(),'recorded':now.isoformat(),'score':float(fitted.predict_proba(x.loc[[stamp]])[0,1]),'actual':None}
+        rec=records.get(stamp.isoformat())
+        if rec: st.info('Current interval research forecast recorded. Results are revealed after expiry.')
+        else: st.caption('Waiting for the next minute-one research observation.')
+        rows=pd.DataFrame(list(records.values())); settled=rows.dropna(subset=['actual']).copy() if not rows.empty else rows
+        st.progress(min(len(settled)/1000,1.0)); st.write(f'{len(settled)} / 1,000 completed paper forecasts')
+        if not settled.empty:
+            settled['correct']=(settled.score>=.5)==settled.actual; st.metric('Prospective research accuracy',f'{settled.correct.mean():.1%}'); st.dataframe(settled,use_container_width=True)
+        if not rows.empty: st.download_button('Export research records',rows.to_csv(index=False),'research.csv',key='research_export')
+        st.caption('Session-only records; export before closing. Historical training refreshes after cache expiry and full page reload. No guaranteed improvement.')
+    except Exception as e: st.warning(f'Research update unavailable: {e}')
+lab()
