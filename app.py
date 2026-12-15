@@ -110,8 +110,8 @@ def live_quote():
             old=[(ts,p) for ts,p in samples if (tick-ts).total_seconds()>=60]
             if old:
                 ts,p=old[-1]; change=price-p
-                st.metric('Recent price change',f'{change:+,.2f} USD',f'{change/p:+.3%} over {(tick-ts).total_seconds():.0f}s')
-            else: st.caption('Collecting one minute of live observations…')
+                st.caption(f'60-second change: {change:+,.2f} USD ({change/p:+.3%})')
+            else: pass
         except Exception as e:
             st.warning(f'Live quote unavailable: {e}')
         target=pd.Timestamp.now(tz='UTC').floor('15min')+pd.Timedelta(minutes=15)
@@ -119,7 +119,7 @@ def live_quote():
             seconds=max(0,int((target-pd.Timestamp.now(tz='UTC')).total_seconds()))
             st.metric('Forecast time remaining',f'{seconds//60:02d}:{seconds%60:02d}')
             if not seconds: st.caption('Forecast expired; awaiting next model update.')
-        st.caption('Latest trade is separate from the candle-based forecast. Polling, not streaming.')
+        st.caption('Live quote · one-second polling')
 
 @st.cache_data(ttl=15,show_spinner=False)
 def book_snapshot():
@@ -136,48 +136,39 @@ def live():
         anchor_stamp=anchor-pd.Timedelta(minutes=1)
         reference=merged.close.get(anchor_stamp,np.nan)
         if stale or not np.isfinite(reference):
-            st.warning('WAIT — awaiting completed boundary candle or fresh data.'); return
+            st.warning('STAY OUT — awaiting completed boundary candle or fresh data.'); return
         p=float(predict(m,x.tail(1))[0])
-        st.metric('Fixed interval reference · Coinbase candle close',f'${reference:,.2f}')
+        st.caption(f'Fixed interval reference: ${reference:,.2f}')
         with st.container(border=True):
             st.caption('FIXED 15-MINUTE INTERVAL FORECAST')
             if stale: st.error('WAIT — market data is stale')
-            elif not passed: st.warning('WAIT — model has not passed benchmark checks')
-            elif .2<p<.8: st.warning('WAIT — weak directional score')
-            elif p>=.8: st.success('UP — research signal')
-            else: st.info('DOWN / FLAT — research signal')
+            elif not passed: st.warning('STAY OUT — model has not passed benchmark checks')
+            elif .2<p<.8: st.warning('STAY OUT — weak directional score')
+            elif p>=.8: st.success('UP — research forecast, not a buy recommendation')
+            else: st.error('DOWN / FLAT — research forecast, not a buy recommendation')
             st.markdown(f'<div style="display:flex;justify-content:space-between;gap:12px;font-size:1.35rem;font-weight:700"><span style="color:#22a85a">UP {p:.0%}</span><span style="color:#e05252">DOWN / FLAT {1-p:.0%}</span></div><div style="display:flex;height:12px;border-radius:8px;overflow:hidden;margin:12px 0"><div style="width:{p*100:.3f}%;background:#22a85a"></div><div style="flex:1;background:#e05252"></div></div>',unsafe_allow_html=True)
             st.caption('Uncalibrated model scores, not verified probabilities.')
             st.write(f'Forecast ends: **{target:%H:%M UTC}**')
             st.caption(f'Interval starts: {anchor:%Y-%m-%d %H:%M UTC} · Model input: {close:%H:%M UTC} · Updated {now:%H:%M:%S UTC}')
-        st.subheader('Historical return distribution')
-        # Empirical 15-minute returns, not a conditional forecast distribution.
-        returns=merged.close.pct_change(15,fill_method=None).dropna().tail(1440)*100
-        hist=go.Figure(go.Histogram(x=returns,nbinsx=45,marker_color='#c9a66b',opacity=.8))
-        hist.add_vline(x=0,line_dash='dash',line_color='#eee0bd')
-        hist.update_layout(template='plotly_dark',paper_bgcolor='#131519',plot_bgcolor='#131519',height=240,margin=dict(l=8,r=8,t=12,b=35),xaxis_title='15-minute return (%)',yaxis_title='Count')
-        st.plotly_chart(hist,use_container_width=True)
-        st.caption('Recent historical returns, overlapping observations; not a predicted settlement distribution.')
         st.subheader('BTC/USD · market chart')
         hours=st.radio('Chart window',[1,3,6,12],index=1,horizontal=True,format_func=lambda h:f'{h}h')
         q=merged.tail(hours*60); fig=go.Figure(go.Candlestick(x=q.index,open=q.open,high=q.high,low=q.low,close=q.close)); fig.update_layout(template='plotly_dark',paper_bgcolor='#131519',plot_bgcolor='#131519',height=340,margin=dict(l=8,r=8,t=10,b=10),xaxis_rangeslider_visible=False,yaxis_side='right'); st.plotly_chart(fig,use_container_width=True)
+        with st.expander('Historical return distribution'):
+            # Empirical 15-minute returns, not a conditional forecast distribution.
+            returns=merged.close.pct_change(15,fill_method=None).dropna().tail(1440)*100
+            hist=go.Figure(go.Histogram(x=returns,nbinsx=45,marker_color='#c9a66b',opacity=.8))
+            hist.add_vline(x=0,line_dash='dash',line_color='#eee0bd')
+            hist.update_layout(template='plotly_dark',paper_bgcolor='#131519',plot_bgcolor='#131519',height=240,margin=dict(l=8,r=8,t=12,b=35),xaxis_title='15-minute return (%)',yaxis_title='Count')
+            st.plotly_chart(hist,use_container_width=True)
+            st.caption('Recent historical returns, overlapping observations; not a predicted settlement distribution.')
         with st.expander('Market buying and selling pressure',expanded=True):
             try:
                 j=book_snapshot(); bids=sum(float(z[1]) for z in j['bids'][:20]); asks=sum(float(z[1]) for z in j['asks'][:20]); share=bids/(bids+asks)
                 st.write(f'**Buy orders {share:.0%} · Sell orders {1-share:.0%}**'); st.progress(share); st.caption('Top 20 order book levels; resting orders, not executed trades. Not used by the model.')
             except Exception: st.caption('Order book unavailable.')
     except Exception as e: st.error(f'Live update unavailable: {e}')
-left,right=st.columns([1,2],gap='medium')
-with left:
-    live_quote()
-    with st.container(border=True):
-        st.caption('MODEL HEALTH')
-        st.metric('Walk-forward accuracy',f'{acc:.1%}')
-        st.metric('Baseline',f'{base:.1%}')
-        st.caption(f'{len(t):,} historical tests · {n_selected} high-score forecasts')
-        if not passed: st.warning('Benchmark not passed')
-with right:
-    live()
+live_quote()
+live()
 with st.expander('AI accuracy & historical testing'):
     st.metric('Walk-forward accuracy',f'{acc:.1%}')
     st.metric('Baseline accuracy',f'{base:.1%}')
