@@ -57,11 +57,11 @@ st.markdown("""<style>
 [data-testid="stMetricLabel"] {white-space: normal;}
 @media(max-width: 600px) {.block-container {padding-left: 1rem; padding-right: 1rem;} h1 {font-size: 1.8rem !important;}}
 </style>""", unsafe_allow_html=True)
-st.title('₿ BTC Super Robot')
+st.title('₿ BTC Super Robot V3')
 st.caption('Bitcoin / USD · 15-minute forecast · Research prototype')
 with st.sidebar:
     days=st.selectbox('Training history (days)',[30,60,90],index=0)
-    st.caption('Market data refreshes every 30 seconds while open.')
+    st.caption('Live quote refreshes every 5 seconds; model refreshes every 30 seconds while open.')
 try:
     with st.spinner('Preparing market history and testing AI models…'):
         d=history(days); m,t=train(d)
@@ -69,12 +69,43 @@ except Exception as e:
     st.error(f'History or training unavailable: {e}'); st.stop()
 acc=accuracy_score(t.actual,t.score>=.5); base=accuracy_score(t.actual,t.baseline); brier=brier_score_loss(t.actual,t.score)
 passed=acc>base and brier<.25
+@st.fragment(run_every='5s')
+def live_quote():
+    with st.container(border=True):
+        st.caption('LIVE MARKET · COINBASE BTC/USD')
+        try:
+            response=requests.get(URL+'/ticker',timeout=5); response.raise_for_status(); quote=response.json()
+            price=float(quote['price']); tick=pd.Timestamp(quote['time']); now=pd.Timestamp.now(tz='UTC')
+            age=(now-tick).total_seconds()
+            if not np.isfinite(price) or price<=0 or age< -5 or age>20:
+                st.warning('Live quote is stale or invalid.'); return
+            st.metric('Latest trade price',f'${price:,.2f}')
+            st.caption(f'Exchange timestamp: {tick:%H:%M:%S UTC} · Age: {max(0,age):.1f}s')
+            samples=st.session_state.get('quote_samples',[])
+            samples=[(ts,p) for ts,p in samples if (now-ts).total_seconds()<=90]
+            if not samples or tick>samples[-1][0]: samples.append((tick,price))
+            st.session_state['quote_samples']=samples
+            old=[(ts,p) for ts,p in samples if (tick-ts).total_seconds()>=60]
+            if old:
+                ts,p=old[-1]; change=price-p
+                st.metric('Recent price change',f'{change:+,.2f} USD',f'{change/p:+.3%} over {(tick-ts).total_seconds():.0f}s')
+            else: st.caption('Collecting one minute of live observations…')
+        except Exception as e:
+            st.warning(f'Live quote unavailable: {e}')
+        target=st.session_state.get('forecast_target')
+        if target is not None:
+            seconds=max(0,int((target-pd.Timestamp.now(tz='UTC')).total_seconds()))
+            st.metric('Forecast time remaining',f'{seconds//60:02d}:{seconds%60:02d}')
+            if not seconds: st.caption('Forecast expired; awaiting next model update.')
+        st.caption('Latest trade is separate from the candle-based forecast. Polling, not streaming.')
+
 @st.fragment(run_every='30s')
 def live():
     try:
         r=recent(); merged=pd.concat([d,r]); merged=merged[~merged.index.duplicated(keep='last')].sort_index().asfreq('5min'); x=features(merged); stamp=x.index[-1]; close=stamp+pd.Timedelta(minutes=5); now=pd.Timestamp.now(tz='UTC'); p=float(predict(m,x.tail(1))[0]); target=close+pd.Timedelta(minutes=15)
+        st.session_state['forecast_target']=target
         stale=now-close>pd.Timedelta(minutes=6) or close>now
-        st.metric('Bitcoin · last completed 5-minute candle',f'${merged.close.loc[stamp]:,.2f}')
+        st.metric('Forecast reference · completed 5-minute candle',f'${merged.close.loc[stamp]:,.2f}')
         with st.container(border=True):
             st.caption('15-MINUTE FORECAST')
             if stale: st.error('WAIT — market data is stale')
@@ -95,6 +126,7 @@ def live():
                 st.write(f'**Buy orders {share:.0%} · Sell orders {1-share:.0%}**'); st.progress(share); st.caption('Top 20 order book levels; resting orders, not executed trades. Not used by the model.')
             except Exception: st.caption('Order book unavailable.')
     except Exception as e: st.error(f'Live update unavailable: {e}')
+live_quote()
 live()
 with st.expander('AI accuracy & historical testing'):
     st.metric('Walk-forward accuracy',f'{acc:.1%}')
